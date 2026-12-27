@@ -71,31 +71,59 @@ case "$cmd" in
     block "Blocked: skipping git hooks (--no-verify/--no-gpg-sign) is forbidden." ;;
 esac
 
-# Never change git config (reads are fine).
-case "$cmd" in
-  *"git config"*)
-    case "$cmd" in
-      *--get* | *--list* | *" -l "* | *" -l") ;;
-      *) block "Blocked: 'git config' changes are forbidden." ;;
-    esac ;;
-esac
+# The checks below look at one command at a time, so that in
+# `git fetch origin master && git push origin feature` the fetch target is not
+# taken for a push target. Splitting ignores quotes, which is fine for a
+# best-effort guard.
+set -f
+while IFS= read -r part; do
+  case " $part " in
+    # Never change git config (reads are fine). A bare `git config <key>` with
+    # nothing after the key is a read too.
+    *" git config "*)
+      case " $part " in
+        *" --get"* | *" --list "* | *" -l "* | *" git config get "* | *" git config list "*) ;;
+        *)
+          # Redirections such as 2>/dev/null are not arguments.
+          # shellcheck disable=SC2086
+          set -- $(printf '%s\n' "${part#*git config}" | sed -E 's/[0-9]*>+[[:space:]]*[^[:space:]]*//g')
+          values=0
+          writes=0
+          for arg in "$@"; do
+            case "$arg" in
+              --global | --local | --system | --worktree) ;;
+              -*) writes=1 ;;
+              set | unset | edit | rename-section | remove-section) writes=1 ;;
+              *) values=$((values + 1)) ;;
+            esac
+          done
+          if [ "$writes" -eq 1 ] || [ "$values" -ne 1 ]; then
+            block "Blocked: 'git config' changes are forbidden."
+          fi ;;
+      esac ;;
+  esac
 
-# Never force-push or push to main/master.
-case "$cmd" in
-  *"git push"*)
-    case "$cmd" in
-      *--force* | *" -f "* | *" -f")
-        block "Blocked: force push only on explicit user request. Use --force-with-lease and confirm with the user first." ;;
-    esac
-    # Match main/master only as a whole ref/token (padding avoids matching
-    # branches like "maintenance" or "main-feature"). Also catch explicit
-    # refspecs like `HEAD:refs/heads/main` / `origin refs/heads/master`.
-    case " $cmd " in
-      *" main "* | *" master "* | *":main "* | *":master "* | \
-        *" refs/heads/main "* | *" refs/heads/master "* | \
-        *":refs/heads/main "* | *":refs/heads/master "*)
-        block "Blocked: never push to main/master. Push the feature branch instead." ;;
-    esac ;;
-esac
+  # Never force-push or push to main/master.
+  case " $part " in
+    *" git push "*)
+      # --force-with-lease is the safe form, so only the plain one is blocked.
+      # A leading + on a refspec forces as well.
+      case " $part " in
+        *" --force "* | *" -f "* | *" +"*)
+          block "Blocked: force push only on explicit user request. Use --force-with-lease and confirm with the user first." ;;
+      esac
+      # Match main/master only as a whole ref/token (padding avoids matching
+      # branches like "maintenance" or "main-feature"). Also catch explicit
+      # refspecs like `HEAD:refs/heads/main` / `origin refs/heads/master`.
+      case " $part " in
+        *" main "* | *" master "* | *":main "* | *":master "* | \
+          *" refs/heads/main "* | *" refs/heads/master "* | \
+          *":refs/heads/main "* | *":refs/heads/master "*)
+          block "Blocked: never push to main/master. Push the feature branch instead." ;;
+      esac ;;
+  esac
+done <<EOF
+$(printf '%s\n' "$cmd" | tr '\t' ' ' | sed -e 's/&&/;/g' -e 's/||/;/g' | tr ';|&()"' "\n\n\n\n\n " | tr "'" ' ')
+EOF
 
 exit 0
